@@ -78,6 +78,7 @@ export function makeRegistry({
   idleDropMs = 400,
   reloadDebounceMs = 60,
   maxAttempts = 5,
+  global,
 } = {}) {
   const logs = sink ?? [];
   const registry = new WorkspaceMcpRegistry({
@@ -89,9 +90,20 @@ export function makeRegistry({
     reloadDebounceMs,
     idleDropMs,
     reconnect: { enabled: true, initialDelayMs: 50, maxDelayMs: 150, maxAttempts },
+    ...(global !== undefined ? { global: { filePath: global } } : {}),
   });
   registry.logs = logs;
   return registry;
+}
+
+/** 临时单文件（全局配置文件用）：返回绝对路径与清理函数。 */
+export async function makeTempFile(tag) {
+  const base = await mkdtemp(join(tmpdir(), "ws-mcp-global-"));
+  const filePath = join(base, `${tag}.yml`);
+  const cleanup = async () => {
+    await rm(base, { recursive: true, force: true }).catch(() => {});
+  };
+  return { filePath, cleanup };
 }
 
 /** 经某 agent 的注册表调用 server 的 pid 工具（无 pid 工具则抛错）。 */

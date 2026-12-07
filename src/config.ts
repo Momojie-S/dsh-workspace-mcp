@@ -1,7 +1,8 @@
 /**
- * 项目级 MCP 配置文件解析。
+ * MCP 配置文件解析（项目级与全局级共用同一 schema 与校验）。
  *
- * 文件格式（YAML，默认路径 <cwd>/.dsh/mcp.servers.yml）:
+ * 项目级文件（默认路径 <cwd>/.dsh/mcp.servers.yml）与全局级文件
+ * （默认 ~/.dsh/mcp.servers.yml，路径经 resolveDshHome 解析）格式完全一致：
  *
  *   servers:
  *     my-server:
@@ -46,6 +47,12 @@ export interface ServerConfig {
   /** 单次 callTool 超时（毫秒），默认 60000。 */
   toolCallTimeoutMs?: number;
   /**
+   * 单次连接尝试 + 首次工具同步的预算（毫秒；与官方 dsh-mcp-client 的
+   * startupTimeoutMs 字段对齐，ADR-0013）。超预算按该次连接尝试失败处理
+   * （走既有树杀 + 退避重连路径）。未配置 = 无预算（SDK 内部行为兜底）。
+   */
+  startupTimeoutMs?: number;
+  /**
    * server instructions 的 UTF-8 字节上限（默认 32768，与官方 dsh-mcp-client
    * 一致）。握手返回的 instructions 包装后超此上限 → 该次连接按失败处理（走重连）。
    */
@@ -63,18 +70,13 @@ export interface McpConfig {
 export const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 
 /**
- * 读取并解析项目级 MCP 配置。
+ * 读取并解析 MCP 配置文件（项目级与全局级共用；ADR-0011）。
  *
- * @param cwd - session 的工作目录（workspace 根）。
- * @param relativePath - 配置文件相对 cwd 的路径，默认 ".dsh/mcp.servers.yml"。
- * @returns 解析后的配置；文件不存在则返回 null（该 workspace 无项目级 MCP）。
+ * @param filePath - 配置文件的绝对路径。
+ * @returns 解析后的配置；文件不存在则返回 null（无 MCP）。
  * @throws 配置文件存在但格式非法时抛错（缺 transport、serverName 非法等）。
  */
-export function loadWorkspaceMcpConfig(
-  cwd: string,
-  relativePath: string = ".dsh/mcp.servers.yml"
-): McpConfig | null {
-  const filePath = resolve(cwd, relativePath);
+export function loadMcpConfigFile(filePath: string): McpConfig | null {
   let raw: string;
   try {
     raw = readFileSync(filePath, "utf8");
@@ -99,6 +101,21 @@ export function loadWorkspaceMcpConfig(
     servers[name] = validateServerConfig(filePath, name, cfg);
   }
   return { servers };
+}
+
+/**
+ * 读取并解析项目级 MCP 配置（按 cwd + 相对路径定位）。
+ *
+ * @param cwd - session 的工作目录（workspace 根）。
+ * @param relativePath - 配置文件相对 cwd 的路径，默认 ".dsh/mcp.servers.yml"。
+ * @returns 解析后的配置；文件不存在则返回 null（该 workspace 无项目级 MCP）。
+ * @throws 配置文件存在但格式非法时抛错（缺 transport、serverName 非法等）。
+ */
+export function loadWorkspaceMcpConfig(
+  cwd: string,
+  relativePath: string = ".dsh/mcp.servers.yml"
+): McpConfig | null {
+  return loadMcpConfigFile(resolve(cwd, relativePath));
 }
 
 /** 校验单个 server 配置。 */
@@ -139,6 +156,19 @@ function validateServerConfig(filePath: string, name: string, cfg: any): ServerC
       throw new Error(`workspace-mcp: ${filePath} server "${name}" toolCallTimeoutMs 必须是正数`);
     }
     out.toolCallTimeoutMs = cfg.toolCallTimeoutMs;
+  }
+  if (cfg.startupTimeoutMs !== undefined) {
+    if (
+      typeof cfg.startupTimeoutMs !== "number" ||
+      !Number.isFinite(cfg.startupTimeoutMs) ||
+      cfg.startupTimeoutMs < 1 ||
+      cfg.startupTimeoutMs > 2 ** 31 - 1
+    ) {
+      throw new Error(
+        `workspace-mcp: ${filePath} server "${name}" startupTimeoutMs 必须是不大于 ${2 ** 31 - 1} 的正数`
+      );
+    }
+    out.startupTimeoutMs = cfg.startupTimeoutMs;
   }
   if (cfg.maxInstructionBytes !== undefined) {
     if (

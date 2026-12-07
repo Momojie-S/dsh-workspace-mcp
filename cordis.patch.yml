@@ -4,4 +4,6 @@
     - id: workspace-mcp
       name: '@momojie-s/dsh-workspace-mcp'
       config:
-        configFile: '.dsh/mcp.servers.yml'   # 默认值，显式写出便于覆盖
+        configFile: '.dsh/mcp.servers.yml'   # 项目级配置（相对 session cwd）
+        globalEnabled: true                   # 全局层开关（ADR-0011）
+        globalConfigFile: 'mcp.servers.yml'   # 全局配置（相对 DSH home 解析，~/.dsh/mcp.servers.yml）

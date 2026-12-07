@@ -1,6 +1,6 @@
 {
   "name": "@momojie-s/dsh-workspace-mcp",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "DSH 插件: 按 workspace(session cwd) 自动加载/卸载 MCP server, 工具注册到 agent scope",
   "type": "module",
   "main": "lib/index.js",
@@ -21,7 +21,7 @@
     "build": "node scripts/build.mjs",
     "build:watch": "tsc --watch",
     "prepare": "node scripts/build.mjs",
-    "test": "node test/classify.mjs && node test/reconnect-smoke.mjs && node test/reconnect-giveup.mjs && node test/session-loss.mjs && node test/restart-recovery.mjs && node test/parity.mjs && node test/tree-kill.mjs && node test/instructions.mjs && node test/shared-share.mjs && node test/shared-isolation.mjs && node test/shared-concurrent-subscribe.mjs && node test/shared-lifecycle.mjs && node test/shared-hotadd.mjs && node test/shared-toollistchanged.mjs && node test/shared-multi-server-partial-remove.mjs && node test/shared-reload.mjs && node test/shared-race-unsubscribe-apply.mjs && node test/shared-race-dispose-queue.mjs && node test/shared-giveup-retry.mjs && node test/shared-fiber-dispose.mjs",
+    "test": "node test/classify.mjs && node test/reconnect-smoke.mjs && node test/reconnect-giveup.mjs && node test/session-loss.mjs && node test/restart-recovery.mjs && node test/parity.mjs && node test/tree-kill.mjs && node test/instructions.mjs && node test/startup-timeout.mjs && node test/shared-share.mjs && node test/shared-isolation.mjs && node test/shared-concurrent-subscribe.mjs && node test/shared-lifecycle.mjs && node test/shared-hotadd.mjs && node test/shared-toollistchanged.mjs && node test/shared-multi-server-partial-remove.mjs && node test/shared-reload.mjs && node test/shared-race-unsubscribe-apply.mjs && node test/shared-race-dispose-queue.mjs && node test/shared-giveup-retry.mjs && node test/shared-fiber-dispose.mjs && node test/global-basic.mjs && node test/global-shadow.mjs && node test/global-pinned.mjs && node test/global-reload.mjs && node test/global-resources.mjs && node test/config-fields.mjs",
     "clean": "node -e \"require('fs').rmSync('lib',{recursive:true,force:true})\""
   },
   "dsh": {
@@ -31,6 +31,7 @@
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",
+    "@deepseek-ai/dsh-home-paths": "^0.2.0-rc.2",
     "@deepseek-ai/dsh-invariants": "^0.2.0-rc.2",
     "@deepseek-ai/dsh-session": "^0.2.0-rc.2",
     "@deepseek-ai/dsh-subprocess": "^0.2.0-rc.2",

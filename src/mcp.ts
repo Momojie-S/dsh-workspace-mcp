@@ -254,6 +254,14 @@ export function resolveReconnectPolicy(
   return merged;
 }
 
+/**
+ * 资源请求（形状与 @deepseek-ai/dsh-mcp-resources 的 McpResourceRequest 一致；
+ * 本地声明避免对那个包的运行时依赖——provider 经 agentCtx 拿服务实例）。
+ */
+export type McpResourceRequest =
+  | { method: "resources/list" | "resources/templates/list"; cursor?: string }
+  | { method: "resources/read"; uri: string };
+
 /** registry 分发工具定义时的回调集（方案C：fetch 在连接层，apply 在注册层）。 */
 export interface SupervisionHooks {
   /** 当前代 tools/list 已拉取（首连、重连成功、toolListChanged 重拉）。幂等分发。 */
@@ -289,6 +297,13 @@ export interface Supervision {
     timeoutMs: number,
     operation: (client: Client) => Promise<T>
   ): Promise<T>;
+  /**
+   * 资源请求路由（ADR-0013）：与官方 dsh-mcp-client 的 provider 行为对齐——
+   * 能力未声明时 list/templates 直接返回空页（不发请求）；timeout 用
+   * toolCallTimeoutMs；只读请求经 invokeWithRecovery，命中重启分类
+   * （会话失效/不可达）时换代重试一次（只读重放安全）。
+   */
+  requestResource(request: McpResourceRequest, exec?: { signal?: AbortSignal }): Promise<unknown>;
   /** 停止监督：树杀兜底 + 断开当前连接、清重连计时器。幂等、不抛。 */
   dispose(): Promise<void>;
 }
@@ -576,6 +591,45 @@ export function startSupervision(
     }
   }
 
+  /**
+   * 资源请求（ADR-0013）：与官方 dsh-mcp-client 的 provider 对齐——能力未声明
+   * （getServerCapabilities 无 resources）时 list/templates 返回空页不发请求
+   * （官方注释：SDK 对未声明能力会写 console.debug，ACP profile 保留 stdout）；
+   * signal 合并调用方取消，timeout 用 toolCallTimeoutMs。只读请求经
+   * invokeWithRecovery：命中重启分类时换代重试一次（重放可证明安全）。
+   */
+  async function requestResource(
+    request: McpResourceRequest,
+    exec?: { signal?: AbortSignal }
+  ): Promise<unknown> {
+    const timeoutMs = cfg.toolCallTimeoutMs ?? 60_000;
+    return invokeWithRecovery<unknown>(`${request.method} 请求`, timeoutMs, (generation): Promise<unknown> => {
+      const options = {
+        ...(exec?.signal !== undefined ? { signal: exec.signal } : {}),
+        timeout: timeoutMs,
+      };
+      const listable = generation.getServerCapabilities()?.resources !== undefined;
+      switch (request.method) {
+        case "resources/list":
+          return listable
+            ? generation.listResources(
+                request.cursor === undefined ? undefined : { cursor: request.cursor },
+                options
+              )
+            : Promise.resolve({ resources: [] });
+        case "resources/templates/list":
+          return listable
+            ? generation.listResourceTemplates(
+                request.cursor === undefined ? undefined : { cursor: request.cursor },
+                options
+              )
+            : Promise.resolve({ resourceTemplates: [] });
+        case "resources/read":
+          return generation.readResource({ uri: request.uri }, options);
+      }
+    });
+  }
+
   /** 等 transport 自己的关闭信号，坏 transport 不至于把 teardown 挂死。 */
   function waitForClose(closed: Promise<void>): Promise<boolean> {
     return new Promise((resolve) => {
@@ -661,30 +715,11 @@ export function startSupervision(
         else log(`${label}: 工具重拉取失败: ${e?.message ?? e}`);
       }
     });
-    try {
-      await generation.connect(transport);
-      if (hasClosed()) {
-        attemptSettled = true;
-        generationDown(generation);
-        return;
-      }
-      // 握手结果里的 server instructions（官方对齐：connect 成功后立即取，
-      // 包装成 `### MCP server: <名>`；空声明 → 空串；超上限按本连接失败处理）。
-      const instructionsText = generation.getInstructions()?.trimEnd() ?? "";
-      const instructions =
-        instructionsText ? `### MCP server: ${serverName}\n\n${instructionsText}` : "";
-      const maxInstructionBytes = cfg.maxInstructionBytes ?? DEFAULT_MAX_INSTRUCTION_BYTES;
-      if (Buffer.byteLength(instructions, "utf8") > maxInstructionBytes) {
-        throw new Error(
-          `${label}: server instructions 超过 maxInstructionBytes（${maxInstructionBytes}，${Buffer.byteLength(instructions, "utf8")} 字节）`
-        );
-      }
-      const tools = await fetchTools(generation, serverName);
-      if (!isCurrent(generation)) return;
-      currentTools = tools;
-      serverInstructions = instructions;
-      hooks.onFetched();
-    } catch (e: any) {
+    /**
+     * 一次连接尝试的失败处理（原 catch 逻辑提取；ADR-0013 起失败源有两类：
+     * 启动步骤自身抛错 / startupTimeoutMs 预算超时——两者都汇到这里）。
+     */
+    const failAttempt = async (e: any): Promise<void> => {
       if (firstAttemptError === undefined) firstAttemptError = e;
       if (isCurrent(generation)) log(`${label}: 连接尝试失败: ${e?.message ?? e}`);
       // 树杀兜底先行：重试风暴下每个失败尝试都可能孤儿化一条解析中（不读 stdin）
@@ -704,6 +739,70 @@ export function startSupervision(
         return;
       }
       generationDown(generation);
+    };
+
+    /**
+     * 启动序列（connect + instructions 校验 + 首次工具拉取）。被预算超时的
+     * 尝试经 attemptInvalidated 守卫不得再写入任何连接级状态（守卫在两个
+     * await 之后各一次；超时路径由 failAttempt 负责树杀 + 关闭 + 退避）。
+     */
+    let attemptInvalidated = false;
+    const startup = (async () => {
+      await generation.connect(transport);
+      if (attemptInvalidated || hasClosed()) {
+        attemptSettled = true;
+        generationDown(generation);
+        return;
+      }
+      // 握手结果里的 server instructions（官方对齐：connect 成功后立即取，
+      // 包装成 `### MCP server: <名>`；空声明 → 空串；超上限按本连接失败处理）。
+      const instructionsText = generation.getInstructions()?.trimEnd() ?? "";
+      const instructions =
+        instructionsText ? `### MCP server: ${serverName}\n\n${instructionsText}` : "";
+      const maxInstructionBytes = cfg.maxInstructionBytes ?? DEFAULT_MAX_INSTRUCTION_BYTES;
+      if (Buffer.byteLength(instructions, "utf8") > maxInstructionBytes) {
+        throw new Error(
+          `${label}: server instructions 超过 maxInstructionBytes（${maxInstructionBytes}，${Buffer.byteLength(instructions, "utf8")} 字节）`
+        );
+      }
+      const tools = await fetchTools(generation, serverName);
+      if (attemptInvalidated || !isCurrent(generation)) return;
+      currentTools = tools;
+      serverInstructions = instructions;
+      hooks.onFetched();
+    })();
+
+    // 启动预算（ADR-0013，官方 startupTimeoutMs 语义：一次尝试 + 首次工具同步
+    // 的总预算）。超时置 attemptInvalidated 并按该次尝试失败处理；预算未配置
+    // 时不设计时器（现状行为：依赖 SDK 内部超时兜底）。
+    const attemptOutcome: { error?: unknown } = await new Promise((resolve) => {
+      let settled = false;
+      let budgetTimer: ReturnType<typeof setTimeout> | undefined;
+      const settle = (error?: unknown): void => {
+        if (settled) return;
+        settled = true;
+        if (budgetTimer !== undefined) {
+          clearTimeout(budgetTimer);
+          budgetTimer = undefined;
+        }
+        resolve(error === undefined ? {} : { error });
+      };
+      budgetTimer =
+        cfg.startupTimeoutMs === undefined
+          ? undefined
+          : setTimeout(() => {
+              attemptInvalidated = true;
+              settle(
+                new Error(
+                  `${label}: 启动超预算（startupTimeoutMs=${cfg.startupTimeoutMs}ms）——connect + 首次工具同步未在预算内完成`
+                )
+              );
+            }, cfg.startupTimeoutMs);
+      budgetTimer?.unref?.();
+      startup.then(() => settle(), (e: unknown) => settle(e));
+    });
+    if (attemptOutcome.error !== undefined) {
+      await failAttempt(attemptOutcome.error);
       return;
     }
     attemptSettled = true;
@@ -711,7 +810,7 @@ export function startSupervision(
       generationDown(generation);
       return;
     }
-    if (!isCurrent(generation)) return;
+    if (attemptInvalidated || !isCurrent(generation)) return;
     connectedAt = Date.now();
     if (failedAttempts > 0) {
       log(`${label}: 重连成功，工具已重新分发（第 ${failedAttempts}/${policy.maxAttempts} 次尝试）`);
@@ -732,6 +831,7 @@ export function startSupervision(
     getCurrentTools: () => currentTools,
     getInstructions: () => serverInstructions,
     invokeWithRecovery,
+    requestResource,
     async dispose() {
       disposed = true;
       settleGenerationWaiters(undefined, new Error(`${label}: 连接已销毁`));

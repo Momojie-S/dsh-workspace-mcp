@@ -1,14 +1,14 @@
 # @momojie-s/dsh-workspace-mcp
 
-DSH 插件：按 **workspace（session cwd）** 自动加载/卸载 MCP server——每个项目自己的 `.dsh/mcp.servers.yml` 只在自己的会话生效，MCP 工具注册到 agent scope，随 agent 生灭自动回收，不同项目的 MCP 互不干扰。
+DSH 插件：**MCP 统一接入**——项目级（每个项目自己的 `.dsh/mcp.servers.yml` 只在自己的会话生效）+ 全局级（≥0.6.0 接管官方 `dsh-mcp-client` patch 实例：`~/.dsh/mcp.servers.yml` 声明全局 server，字段与官方一致）。MCP 工具注册到 agent scope，随 agent 生灭自动回收，不同项目的 MCP 互不干扰；全局 server 插件加载即连接、常驻不回收，并具备官方 client 没有的调用内重启自愈。
 
 ## 环境要求
 
-- DSH `>= 0.1.0-rc.6`（已验证至 `0.2.2-rc.5`）
+- DSH `>= 0.2.0-rc.2`（已验证至 `0.2.2-rc.5`；全局层与 resources 需 ≥0.2.2-rc.5）
 
 ## 用法
 
-项目根放 `.dsh/mcp.servers.yml`：
+**项目级**：项目根放 `.dsh/mcp.servers.yml`：
 
 ```yaml
 servers:
@@ -24,7 +24,26 @@ servers:
       Authorization: "Bearer <token>"
 ```
 
-字段与 `@deepseek-ai/dsh-mcp-client` 对齐（`transport` / `command` / `args` / `env` / `url` / `headers` / `toolCallTimeoutMs` / `maxInstructionBytes` / `reconnect`）。
+**全局级**（≥0.6.0，[ADR-0011](docs/design/decisions/0011-global-mcp-takeover.md)）：`~/.dsh/mcp.servers.yml`（路径经 `DSH_HOME` 解析）声明全局 server，**schema 与项目级完全一致**——从官方 patch 的 dsh-mcp-client 条目迁移就是把 `config` 字段原样抄进来：
+
+```yaml
+# ~/.dsh/mcp.servers.yml —— 对所有挂了本插件的 profile 生效
+servers:
+  chrome_devtools:
+    transport: stdio
+    command: npx
+    args: ["-y", "chrome-devtools-mcp@1.14.0", "--browser-url", "http://127.0.0.1:19999"]
+  momoyu_soul:
+    transport: streamable-http
+    url: http://127.0.0.1:21011/mcp/agent
+    toolCallTimeoutMs: 120000
+    reconnect:
+      maxAttempts: 1000
+```
+
+全局层行为：插件加载即连接（不等任何会话）、零订阅者不回收（官方常驻语义）；改文件存盘热重载（只重建变化的 server，项目级连接无感）；server instructions / MCP resources（`list_mcp_resources` 三件套的数据源，≥0.6.0，[ADR-0013](docs/design/decisions/0013-resources-and-startup-budget.md)）与工具同生命周期。接管后 patch 里的官方 `dsh-mcp-client` 实例条目应删除，MCP 工具来源收敛为一家。
+
+字段与 `@deepseek-ai/dsh-mcp-client` 对齐（`transport` / `command` / `args` / `env` / `url` / `headers` / `toolCallTimeoutMs` / `startupTimeoutMs` / `maxInstructionBytes` / `reconnect`）。
 
 - agent 创建即连接注册（`agent/created`），**首个模型请求就含这些工具**；headless "create 后立刻发消息" 的竞速场景第 1 步可能没有，第 2 步必有
 - **server instructions 注入 system prompt（≥0.5.0，与全局 MCP 一致）**：握手返回的 server instructions 以 `### MCP server: <名>` 包装，注册为该 agent 的 system prompt section（`mcp:<server>` 名、`MCP_SERVERS` 排序位、字面文本不做变量插值）。跨工具全局口径（坐标格式、分辨率等）server 侧声明一次即可见；此前走本插件时这段文字会被丢弃（全局 dsh-mcp-client 会注入，行为现已对齐）。断线不清快照、重连成功后自动更新；超 `maxInstructionBytes`（默认 32KB，官方同款上限）按该次连接失败处理走重连
@@ -45,18 +64,19 @@ dsh --profile headless --patch <(echo "- insert:
       name: file:///D:/code/workspace/deepseek-harness-101/plugins/dsh-workspace-mcp/lib/index.js") "任务…"
 ```
 
-### 与全局 MCP 的同名遮蔽（实测结论）
+### 与全局 MCP 的同名遮蔽（≥0.6.0，ADR-0012）
 
-两边工具名都是 `mcp__<serverName>__<tool>`，冲突语义来自 DSH 工具注册表——agent 作用域遮蔽全局（per-tool，按名字逐个遮蔽）：
+项目与全局配置里出现**同一个 serverName**（配置文件里的键名）时，项目级对该 agent **整个 server 让位**——不是逐工具合并：
 
 | 场景 | 行为 |
 |---|---|
 | serverName 不同 | 共存，两组工具模型都可见（正常用法） |
-| 同 serverName（工具名撞车） | 项目级赢：模型看到并调用的都是项目版（web 从第 1 步起；竞速输了的场景第 1 步可能暂用全局版，第 2 步起项目版）。全局版对没配此 server 的其它 workspace 不受影响 |
-| 全局 patch 里两条同 serverName | 后者整代注册回滚，日志报 `already registered`，该 server 一个工具都没有 |
+| 同 serverName | 项目级赢：该 agent 只看到项目版的工具（全局版整体不可见，哪怕项目版配错）；其他没有项目条目的 workspace 不受影响，照常用全局版 |
+| 项目条目删除后 | 该 agent 自动回退订阅全局版（热切换，无需重启） |
+| 全局文件里两条同 serverName | 后者整代注册回滚，日志报 `already registered`，该 server 一个工具都没有 |
 | 同一个 yml 里重复 server 键 | YAML 后键覆盖前键 |
 
-同名遮蔽是刻意覆盖的正规姿势（如把全局 server 指向本地 dev 实例调试）；无意撞名就改 serverName。若两边工具列表不完全一致，只有重名的那部分被遮蔽，其余各自可见。
+同名覆盖是刻意定制的正规姿势（如把全局 server 指向本地 dev 实例调试）；想两边都用就改一个的 serverName（工具名前缀随之改变，互不干扰）。
 
 ## 安装
 
@@ -98,7 +118,9 @@ dsh web --dump-config | Select-String workspace-mcp   # 应看到对应层
 
 | 字段 | 默认值 | 说明 |
 |------|--------|------|
-| `configFile` | `.dsh/mcp.servers.yml` | 相对 workspace 根的配置文件路径 |
+| `configFile` | `.dsh/mcp.servers.yml` | 相对 workspace 根的项目级配置文件路径 |
+| `globalEnabled` | `true` | 全局层开关（≥0.6.0，ADR-0011） |
+| `globalConfigFile` | `mcp.servers.yml` | 全局配置文件名，相对 DSH home（`~/.dsh/`）解析；绝对路径则整体覆盖 |
 | `verbose` | `false` | 输出连接/注册详细日志，排查用 |
 | `idleDropMs` | `30000` | 连接的最后一名订阅者离开后的保留宽限；0 = 立即回收（不推荐——单 agent 正常退出也会杀掉 server，丢热态） |
 | `reconnect.enabled` | `true` | 断线/启动失败是否自动重连 |
@@ -106,7 +128,7 @@ dsh web --dump-config | Select-String workspace-mcp   # 应看到对应层
 | `reconnect.maxDelayMs` | `30000` | 退避封顶；连接存活超此值则重置尝试预算（偶发崩的能无限恢复，crash-loop 的被掐掉） |
 | `reconnect.maxAttempts` | `10` | 一次断线周期内最大连续失败次数，耗尽后卸载该 server 全部订阅者的工具；任一新 agent 订阅或改配置文件即重开预算重试 |
 
-per-server 覆盖（`.dsh/mcp.servers.yml`，同名项优先于插件级）：
+per-server 覆盖（项目级 `.dsh/mcp.servers.yml` 与全局 `~/.dsh/mcp.servers.yml` 通用，同名项优先于插件级）：
 
 ```yaml
 servers:
@@ -115,6 +137,7 @@ servers:
     command: npx
     args: ["-y", "some-mcp"]
     maxInstructionBytes: 65536   # server instructions 字节上限（默认 32768）
+    startupTimeoutMs: 30000      # 单次连接尝试 + 首次工具同步预算（≥0.6.0，官方同款字段）
     reconnect:
       enabled: true
       initialDelayMs: 1000

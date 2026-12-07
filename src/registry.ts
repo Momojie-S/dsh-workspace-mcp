@@ -24,7 +24,7 @@
 
 import chokidar from "chokidar";
 import { resolve } from "node:path";
-import { loadWorkspaceMcpConfig, type ReconnectPolicy, type ServerConfig } from "./config.js";
+import { loadMcpConfigFile, loadWorkspaceMcpConfig, type ReconnectPolicy, type ServerConfig } from "./config.js";
 import {
   buildToolDefinition,
   publicToolName,
@@ -68,6 +68,18 @@ export interface RegistryOptions {
   idleDropMs: number;
   /** 插件级重连默认。 */
   reconnect: Partial<ReconnectPolicy>;
+  /**
+   * 全局层（ADR-0011）：全局配置文件的绝对路径（resolveDshHome 解析）。
+   * 缺省 = 不启用全局层（维持纯项目级行为）。
+   */
+  global?: { filePath: string };
+}
+
+/** 订阅来源（ADR-0011）：条目出自哪个配置文件（项目 yml 或全局文件）。 */
+interface SourceRef {
+  pathKey: string;
+  filePath: string;
+  ps?: PathState;
 }
 
 /** 一个 agent 在一条共享连接上的订阅项。 */
@@ -80,13 +92,15 @@ interface Subscriber {
   disposers: Map<string, () => void>;
 }
 
-/** 一条共享连接：一个 server 条目 × 一个 workspace 的全体 agent。 */
+/** 一条共享连接：一个 server 条目 × 一个来源文件的全体订阅 agent。 */
 interface SharedConnection {
   key: string;
   pathKey: string;
   filePath: string;
   serverName: string;
   cfg: ServerConfig;
+  /** 全局条目的连接（ADR-0011）：插件加载即建、refs 归零不回收（跳过 grace）。 */
+  pinned: boolean;
   policy: ReconnectPolicy;
   supervision: Supervision;
   hooks: {
@@ -110,7 +124,10 @@ interface SharedConnection {
 interface PathState {
   key: string;
   filePath: string;
-  cwd: string;
+  /** workspace 路径 = 所属 workspace 根（reload 读 yml 用）；全局路径无此语义。 */
+  cwd?: string;
+  /** 路径类别：workspace = 订阅驱动 + 空闲回收；global = 配置驱动 + 常驻（ADR-0011）。 */
+  kind: "workspace" | "global";
   liveAgents: Set<string>;
   watcher?: ReturnType<typeof chokidar.watch>;
   reloadTimer?: ReturnType<typeof setTimeout>;
@@ -135,6 +152,8 @@ export class WorkspaceMcpRegistry {
   private agents = new Map<string, AgentEntry>();
   private ensuring = new Map<string, Promise<void>>();
   private disposed = false;
+  /** 全局层配置（ADR-0011）；initGlobalLayer 设置后生效。 */
+  private globalOpts?: { filePath: string };
 
   constructor(private readonly opts: RegistryOptions) {}
 
@@ -158,7 +177,7 @@ export class WorkspaceMcpRegistry {
     }
     let ps = this.paths.get(pathKey);
     if (!ps) {
-      ps = { key: pathKey, filePath, cwd, liveAgents: new Set(), reloading: false, dirty: false };
+      ps = { key: pathKey, filePath, cwd, kind: "workspace", liveAgents: new Set(), reloading: false, dirty: false };
       this.paths.set(pathKey, ps);
     }
     const wasEmpty = ps.liveAgents.size === 0;
@@ -220,31 +239,128 @@ export class WorkspaceMcpRegistry {
     this.registerAgentPresence(agentId, cwd, agentCtx);
     const entry = this.agents.get(agentId);
     if (!entry) return;
-    let cfg: Awaited<ReturnType<typeof loadWorkspaceMcpConfig>>;
+    this.ensureEntryExpected(entry, true);
+  }
+
+  /**
+   * 按期望集确保该 agent 订阅齐全（同步、幂等；ADR-0011/0012）：
+   * 期望集 = 项目 yml 条目 ∪（全局条目 − 被项目同名遮蔽者）。
+   *
+   * 快速路径（逐条目）：簿记命中、连接健在且来源一致 → 跳过。自检判据不信任
+   * 簿记之外的任何状态（R5/R6 附注）。
+   *
+   * 保守语义（沿用既有纪律）：任一配置文件本轮读取/解析失败 → 本轮整个跳过、
+   * 现状不动（ensure 只增不删，删除归 reload）。项目文件读失败时全局条目同样
+   * 跳过——缺项目条目集就无法判定整 server 遮蔽，贸然订阅全局同名条目会覆盖
+   * 簿记里按 serverName 键存的项目连接引用（键冲突，ADR-0012）。
+   *
+   * @param markDirty - reload pass 内调用（自身就是 pass 的落位）传 false；
+   *   外部时机（created / pre-step / 全局 reload 收尾）传 true，命中在途 reload
+   *   时对来源 path 置 dirty 触发补跑。
+   */
+  private ensureEntryExpected(entry: AgentEntry, markDirty: boolean): void {
+    if (this.disposed) return;
+    let project: Record<string, ServerConfig> | undefined;
     try {
-      cfg = loadWorkspaceMcpConfig(cwd, this.opts.configFile);
+      const cfg = loadMcpConfigFile(entry.filePath);
+      project = cfg?.servers ?? {};
     } catch (e: any) {
-      // 瞬态读取/解析错误：保守不动（订阅集的清空归 reload 流程管）
-      this.log(`cwd=${cwd} 配置读取失败（保守保留现状）: ${e?.message ?? e}`);
+      this.log(`cwd=${entry.cwd} 配置读取失败（本轮保守跳过）: ${e?.message ?? e}`);
       return;
     }
-    if (!cfg) return; // ENOENT：无配置；watcher 已在位，文件出现后由 reload 落位
-    for (const [serverName, serverCfg] of Object.entries(cfg.servers)) {
-      // 快速路径：簿记命中且连接健在且本 agent 已是订阅者 → 跳过。
-      // 局限注明（规格 §4.4 R6 附注的预授权退化）：此判据 = yml 期望集 vs 簿记 + 连接活性，
-      // 未枚举 cordis tools 实际注册面——簿记与注册面若失配（理论上已被入队即摘纪律压到最低），
-      // 此自检不可见，依赖日志与集成测试兜底。
-      const existing = entry.subscriptions.get(serverName);
-      if (
-        existing &&
-        !existing.disposed &&
-        !existing.givenUp &&
-        existing.subscribers.has(agentId)
-      ) {
-        continue;
+    const projectEntries: Record<string, ServerConfig> = project ?? {};
+    let global: Record<string, ServerConfig> | undefined;
+    let globalPs: PathState | undefined;
+    if (this.globalOpts) {
+      globalPs = this.paths.get(normalizePathKey(this.globalOpts.filePath));
+      try {
+        const cfg = loadMcpConfigFile(this.globalOpts.filePath);
+        global = cfg?.servers ?? {};
+      } catch (e: any) {
+        this.log(`全局配置读取失败（本轮保守跳过全局条目）: ${e?.message ?? e}`);
+        global = undefined;
       }
-      this.subscribeAgentExternal(entry, serverName, serverCfg as ServerConfig);
     }
+    for (const [serverName, serverCfg] of Object.entries(projectEntries)) {
+      this.ensureSubscription(
+        entry,
+        serverName,
+        serverCfg,
+        { pathKey: entry.pathKey, filePath: entry.filePath, ps: this.paths.get(entry.pathKey) },
+        markDirty
+      );
+    }
+    if (global !== undefined && globalPs !== undefined) {
+      for (const [serverName, serverCfg] of Object.entries(global)) {
+        if (Object.hasOwn(projectEntries, serverName)) continue; // ADR-0012：项目存在即整 server 遮蔽
+        this.ensureSubscription(
+          entry,
+          serverName,
+          serverCfg,
+          { pathKey: globalPs.key, filePath: globalPs.filePath, ps: globalPs },
+          markDirty
+        );
+      }
+    }
+  }
+
+  /**
+   * 确保单条期望订阅（同步段）：快速路径命中 → 跳过；簿记里的现存连接来源
+   * 与期望来源不一致（遮蔽生效/解除引起的项目↔全局切换，ADR-0012）→ 先同步
+   * 退订旧来源再订新来源——同名工具的注册权必须先让位，否则新旧两连接对同一
+   * agent 各持一份同名注册，后注册方整代回滚。
+   */
+  private ensureSubscription(
+    entry: AgentEntry,
+    serverName: string,
+    serverCfg: ServerConfig,
+    source: SourceRef,
+    markDirty: boolean
+  ): void {
+    const existing = entry.subscriptions.get(serverName);
+    if (existing !== undefined) {
+      if (existing.pathKey === source.pathKey) {
+        if (this.subscriptionFresh(entry, serverName, source.pathKey)) return;
+      } else {
+        this.switchSubscriptionSource(entry, serverName, existing);
+      }
+    }
+    this.subscribeAgentExternal(entry, serverName, serverCfg, source, markDirty);
+  }
+
+  /**
+   * 同步段来源切换：立即卸载旧来源的注册并摘簿记（不走连接串行链——新来源的
+   * 注册必须紧随其后，跨链排队无法保证先后）。活性防护与 enqueueUnsubscribe
+   * 的同步段一致：先置 sub.active = false（在途 apply 跳过），再 strip。
+   */
+  private switchSubscriptionSource(
+    entry: AgentEntry,
+    serverName: string,
+    oldConn: SharedConnection
+  ): void {
+    const sub = oldConn.subscribers.get(entry.agentId);
+    if (sub) {
+      sub.active = false;
+      stripSubscriberTools(sub);
+      oldConn.subscribers.delete(entry.agentId);
+      this.log(
+        `conn "${oldConn.serverName}"@${oldConn.filePath}: 来源切换退订 ${entry.agentId} (refs=${oldConn.subscribers.size})`
+      );
+      if (oldConn.subscribers.size === 0 && !oldConn.pinned) this.armGraceTimer(oldConn);
+    }
+    entry.subscriptions.delete(serverName);
+  }
+
+  /** 快速路径：簿记命中 + 连接健在 + 未 given-up + 仍是订阅者 + 来源一致。 */
+  private subscriptionFresh(entry: AgentEntry, serverName: string, pathKey: string): boolean {
+    const existing = entry.subscriptions.get(serverName);
+    return (
+      existing !== undefined &&
+      !existing.disposed &&
+      !existing.givenUp &&
+      existing.pathKey === pathKey &&
+      existing.subscribers.has(entry.agentId)
+    );
   }
 
   /**
@@ -262,7 +378,13 @@ export class WorkspaceMcpRegistry {
     const entry = this.agents.get(agentId);
     if (!entry) return;
     for (const [serverName, serverCfg] of Object.entries(servers)) {
-      this.subscribeAgentExternal(entry, serverName, serverCfg);
+      this.subscribeAgentExternal(
+        entry,
+        serverName,
+        serverCfg,
+        { pathKey: entry.pathKey, filePath: entry.filePath, ps: this.paths.get(entry.pathKey) },
+        true
+      );
     }
   }
 
@@ -270,40 +392,61 @@ export class WorkspaceMcpRegistry {
   // 订阅（同步段 + 入队）
   // ------------------------------------------------------------------
 
-  /** 外部订阅（agent/created、pre-step 自愈）：reload in-flight 时置 dirty。 */
+  /** 外部订阅（agent/created、pre-step 自愈、全局 reload 收尾）：reload in-flight 时对来源 path 置 dirty。 */
   private subscribeAgentExternal(
     entry: AgentEntry,
     serverName: string,
-    serverCfg: ServerConfig
+    serverCfg: ServerConfig,
+    source: SourceRef,
+    markDirty: boolean
   ): void {
-    const ps = this.paths.get(entry.pathKey);
-    const conn = this.subscribeAgent(entry, ps, serverName, serverCfg);
-    if (conn && ps?.reloading) ps.dirty = true;
-  }
-
-  /** 枚举内订阅（reload pass 自己的落位）：不置 dirty（本身就是 pass）。 */
-  private subscribeAgentEnumerate(
-    entry: AgentEntry,
-    ps: PathState,
-    serverName: string,
-    serverCfg: ServerConfig
-  ): void {
-    this.subscribeAgent(entry, ps, serverName, serverCfg);
+    const conn = this.subscribeAgent(entry, serverName, serverCfg, source);
+    if (conn && markDirty && source.ps?.reloading) source.ps.dirty = true;
   }
 
   /**
    * 同步段：liveAgents 登记[幂等] + 订阅簿记登记 + 连接 get-or-create 占位
    * （given-up → 换代重建重开预算；grace 期内 → 取消计时器复用），
    * 随后入队「登记订阅者 → 套用当前代已拉取的工具定义」。
+   * 连接键与来源（source）绑定：项目条目 = agent 的 workspace yml；全局条目 =
+   * 全局文件（ADR-0011）——同名 server 在不同 agent 处可落到不同连接。
    */
   private subscribeAgent(
     entry: AgentEntry,
-    ps: PathState | undefined,
+    serverName: string,
+    serverCfg: ServerConfig,
+    source: SourceRef
+  ): SharedConnection | undefined {
+    if (this.disposed || !source.ps) return undefined;
+    const conn = this.getOrCreateConnection(source, serverName, serverCfg);
+    if (!conn) return undefined;
+    // 订阅簿记登记（同步段；入队即摘的对称面：加入也是同步段）
+    entry.subscriptions.set(serverName, conn);
+    this.enqueueSubscribe(conn, entry);
+    return conn;
+  }
+
+  /** given-up 连接的换代重建（重开预算；订阅者条目保留，onFetched 随共享恢复）。 */
+  private reviveIfGivenUp(conn: SharedConnection): void {
+    if (!conn.givenUp) return;
+    this.log(`conn "${conn.serverName}"@${conn.filePath}: given-up 收到新订阅，重开预算重建`);
+    void conn.supervision.dispose().catch(() => {});
+    conn.supervision = startSupervision(conn.serverName, conn.cfg, conn.policy, conn.hooks, conn.logFn);
+    conn.givenUp = false;
+  }
+
+  /**
+   * 连接 get-or-create（同步段）。项目连接订阅驱动（首个订阅者触发创建）；
+   * 全局连接配置驱动 + pinned（ensurePinnedConnection 也可先于任何订阅创建）。
+   */
+  private getOrCreateConnection(
+    source: SourceRef,
     serverName: string,
     serverCfg: ServerConfig
   ): SharedConnection | undefined {
+    const ps = source.ps;
     if (this.disposed || !ps) return undefined;
-    const key = connKeyOf(entry.filePath, serverName);
+    const key = connKeyOf(source.filePath, serverName);
     let conn = this.connections.get(key);
     if (conn && conn.disposed) conn = undefined;
     if (!conn) {
@@ -311,19 +454,21 @@ export class WorkspaceMcpRegistry {
       try {
         policy = resolveReconnectPolicy(
           this.opts.reconnect,
-          (serverCfg as ServerConfig).reconnect,
+          serverCfg.reconnect,
           `server "${serverName}"`
         );
       } catch (e: any) {
-        this.log(`server "${serverName}"@${entry.filePath} 配置异常: ${e?.message ?? e}`);
+        this.log(`server "${serverName}"@${source.filePath} 配置异常: ${e?.message ?? e}`);
         return undefined;
       }
+      const pinned = ps.kind === "global";
       const fresh: SharedConnection = {
         key,
         pathKey: ps.key,
-        filePath: entry.filePath,
+        filePath: source.filePath,
         serverName,
-        cfg: serverCfg as ServerConfig,
+        cfg: serverCfg,
+        pinned,
         policy,
         subscribers: new Map(),
         chain: Promise.resolve(),
@@ -348,7 +493,7 @@ export class WorkspaceMcpRegistry {
             fresh.givenUp = true;
             for (const sub of fresh.subscribers.values()) stripSubscriberTools(sub);
             this.log(
-              `conn "${serverName}"@${entry.filePath}: 重连预算耗尽，已卸载全部订阅者的工具（订阅者保留）；新订阅或配置重载将重开预算`
+              `conn "${serverName}"@${source.filePath}: 重连预算耗尽，已卸载全部订阅者的工具（订阅者保留）；新订阅或配置重载将重开预算`
             );
           });
         },
@@ -359,22 +504,23 @@ export class WorkspaceMcpRegistry {
       fresh.ready = fresh.supervision.ready;
       this.connections.set(key, fresh);
       conn = fresh;
-      this.log(`conn "${serverName}"@${entry.filePath}: 已建立共享连接`);
+      this.log(
+        `conn "${serverName}"@${source.filePath}: 已建立共享连接${pinned ? "（全局，pinned）" : ""}`
+      );
     } else {
-      if (conn.givenUp) {
-        // given-up → 新订阅重开预算：换代重建 supervision，订阅者条目保留
-        // （重建完成后 onFetched 会把工具重新分发给他们——旧订阅者随共享恢复）
-        this.log(`conn "${serverName}"@${entry.filePath}: given-up 收到新订阅，重开预算重建`);
-        void conn.supervision.dispose().catch(() => {});
-        conn.supervision = startSupervision(serverName, conn.cfg, conn.policy, conn.hooks, conn.logFn);
-        conn.givenUp = false;
-      }
+      this.reviveIfGivenUp(conn);
       clearGraceTimer(conn);
     }
-    // 订阅簿记登记（同步段；入队即摘的对称面：加入也是同步段）
-    entry.subscriptions.set(serverName, conn);
-    this.enqueueSubscribe(conn, entry);
     return conn;
+  }
+
+  /**
+   * 全局连接的配置驱动 ensure（ADR-0011）：不等任何订阅者，读全局条目即建
+   * 连接（pinned：插件加载即连、永不因无 agent 回收——官方常驻语义）。
+   * reload 收尾也会调用它重挂新条目。
+   */
+  private ensurePinnedConnection(ps: PathState, serverName: string, serverCfg: ServerConfig): void {
+    this.getOrCreateConnection({ pathKey: ps.key, filePath: ps.filePath, ps }, serverName, serverCfg);
   }
 
   private enqueueSubscribe(conn: SharedConnection, entry: AgentEntry): void {
@@ -407,7 +553,8 @@ export class WorkspaceMcpRegistry {
       this.log(
         `conn "${conn.serverName}"@${conn.filePath}: unsubscribe ${agentId} (refs=${conn.subscribers.size})`
       );
-      if (conn.subscribers.size === 0) this.armGraceTimer(conn);
+      // pinned 连接（ADR-0011）跳过 grace：官方全局语义——连接不随订阅者清零回收
+      if (conn.subscribers.size === 0 && !conn.pinned) this.armGraceTimer(conn);
     });
   }
 
@@ -484,6 +631,7 @@ export class WorkspaceMcpRegistry {
       return;
     }
     this.applyInstructionsSection(conn, sub);
+    this.applyResourcesProvider(conn, sub);
   }
 
   /**
@@ -523,6 +671,37 @@ export class WorkspaceMcpRegistry {
       sub.disposers.delete(sectionKey);
       this.log(
         `conn "${conn.serverName}"@${conn.filePath}: 订阅者 ${sub.agentId} instructions section 注册失败（不影响工具）: ${e?.message ?? e}`
+      );
+    }
+  }
+
+  /**
+   * 把资源提供方注册进订阅者 agent 的 mcpResources 服务（ADR-0013，per-agent
+   * scope layer，与 instructions section 同机制）。provider 只做路由——请求经
+   * supervision.requestResource 走当前代 + 重启自愈；能力判定/空页语义在
+   * 连接层（mcp.ts）。服务缺失（headless 形态/测试桩）时防御跳过、不影响工具。
+   *
+   * 与工具/section 同一份 disposers 清理：退订、given-up 卸载、置换重注册都
+   * 自动跟随——资源可用性与工具可用性同生命周期。
+   */
+  private applyResourcesProvider(conn: SharedConnection, sub: Subscriber): void {
+    const mcpResources = (sub.agentCtx as any)?.mcpResources;
+    if (!mcpResources || typeof mcpResources.register !== "function") {
+      this.log(
+        `conn "${conn.serverName}"@${conn.filePath}: 订阅者 ${sub.agentId} 无 mcpResources 服务，跳过资源提供方注册`
+      );
+      return;
+    }
+    const disposerKey = `mcpResources:${conn.serverName}`;
+    try {
+      const dispose = mcpResources.register(conn.serverName, {
+        request: (request: any, exec: any) => conn.supervision.requestResource(request, exec),
+      });
+      sub.disposers.set(disposerKey, typeof dispose === "function" ? () => dispose() : () => {});
+    } catch (e: any) {
+      sub.disposers.delete(disposerKey);
+      this.log(
+        `conn "${conn.serverName}"@${conn.filePath}: 订阅者 ${sub.agentId} 资源提供方注册失败（不影响工具）: ${e?.message ?? e}`
       );
     }
   }
@@ -607,6 +786,49 @@ export class WorkspaceMcpRegistry {
   }
 
   // ------------------------------------------------------------------
+  // 全局层（ADR-0011）：初始化与常驻 watcher
+  // ------------------------------------------------------------------
+
+  /**
+   * 初始化全局层（apply 时 fire-and-forget 调用）：登记全局 path 状态（kind
+   * = global，watcher 常驻、不随 agent 生灭、liveAgents 恒空）、立即读文件
+   * 配置驱动建连（pinned，官方常驻语义——连接先于任何 agent 存在）。文件尚
+   * 不存在 = 暂无全局 MCP；watcher 已在位，文件出现后 reload 落位。
+   */
+  async initGlobalLayer(filePath: string): Promise<void> {
+    if (this.disposed) return;
+    this.globalOpts = { filePath };
+    const pathKey = normalizePathKey(filePath);
+    let ps = this.paths.get(pathKey);
+    if (!ps) {
+      ps = { key: pathKey, filePath, kind: "global", liveAgents: new Set(), reloading: false, dirty: false };
+      this.paths.set(pathKey, ps);
+    }
+    if (!ps.watcher) this.attachWatcher(ps);
+    await this.reloadGlobalNow();
+  }
+
+  /**
+   * 全局配置立即重载（不经防抖）：initGlobalLayer 的建连路径与测试入口。
+   * watcher 路径走 scheduleReload（带防抖 + 互斥 + dirty 补跑）。
+   */
+  async reloadGlobalNow(): Promise<void> {
+    if (this.disposed || !this.globalOpts) return;
+    const ps = this.paths.get(normalizePathKey(this.globalOpts.filePath));
+    if (!ps) return;
+    if (ps.reloading) {
+      ps.dirty = true;
+      return;
+    }
+    ps.reloading = true;
+    try {
+      await this.reloadAll(ps);
+    } catch (e: any) {
+      this.log(`全局重载失败: ${e?.message ?? e}`);
+    }
+  }
+
+  // ------------------------------------------------------------------
   // reload：互斥 + dirty 终止语义 + 重挂枚举 + 收尾三件事
   // ------------------------------------------------------------------
 
@@ -647,7 +869,8 @@ export class WorkspaceMcpRegistry {
       }
     } finally {
       ps.reloading = false;
-      if (ps.liveAgents.size === 0 && !this.disposed) {
+      // workspace 路径：liveAgents 空 → 回收；global 路径：常驻，永不回收（ADR-0011）
+      if (ps.kind === "workspace" && ps.liveAgents.size === 0 && !this.disposed) {
         this.closeWatcher(ps);
         this.paths.delete(ps.key);
       }
@@ -655,16 +878,21 @@ export class WorkspaceMcpRegistry {
   }
 
   /**
-   * 一轮 reload（永不抛）：读 yml（区分 ENOENT/瞬态两类失败）→ 删除/变更条目
-   * 立即 dispose（树杀联动，不走 grace）→ 重挂枚举 liveAgents × yml 全条目
-   * （幂等 ensure+subscribe）。
+   * 一轮 reload（永不抛）：按 path 类别分流——workspace 读 yml（区分 ENOENT/
+   * 瞬态两类失败）；global 读全局文件（ENOENT = 明确清空全局 MCP）。
+   * 共同尾段：删除/变更条目立即 dispose（树杀联动，不走 grace）→ 期望集重挂。
    */
   private async reloadOnce(ps: PathState): Promise<void> {
     let entries: Array<[string, ServerConfig]>;
     try {
-      const cfg = loadWorkspaceMcpConfig(ps.cwd, this.opts.configFile);
-      // ENOENT（文件删除）= 明确失效 → 空条目集对账：摘除全部订阅并整树回收
-      entries = cfg ? Object.entries(cfg.servers) : [];
+      if (ps.kind === "global") {
+        const cfg = loadMcpConfigFile(ps.filePath);
+        entries = cfg ? Object.entries(cfg.servers) : [];
+      } else {
+        const cfg = loadWorkspaceMcpConfig(ps.cwd!, this.opts.configFile);
+        // ENOENT（文件删除）= 明确失效 → 空条目集对账：摘除全部订阅并整树回收
+        entries = cfg ? Object.entries(cfg.servers) : [];
+      }
     } catch (e: any) {
       // 瞬态读取/解析错误：保守保留上一配置连接，等下一事件收敛
       // （避免编辑器原子保存窗口期的整树误杀）
@@ -680,9 +908,12 @@ export class WorkspaceMcpRegistry {
       if (!fresh || !serverConfigEquals(conn.cfg, fresh as ServerConfig)) {
         this.connections.delete(key);
         // 同步摘除各 live agent 对该连接的簿记项（连接不复存在；残留会让
-        // disposed 扇出枚举到死连接、pre-step 自检失明——与「入队即摘」同一纪律）
-        for (const agentId of ps.liveAgents) {
-          const entry = this.agents.get(agentId);
+        // disposed 扇出枚举到死连接、pre-step 自检失明——与「入队即摘」同一纪律）。
+        // workspace：该 path 的 liveAgents；global：全体 agent（全局条目的
+        // 订阅者可能来自任何 workspace，ADR-0011）。
+        const holders =
+          ps.kind === "global" ? this.agents.values() : [...ps.liveAgents].map((id) => this.agents.get(id)).filter((x): x is AgentEntry => x !== undefined);
+        for (const entry of holders) {
           if (entry && entry.subscriptions.get(conn.serverName) === conn) {
             entry.subscriptions.delete(conn.serverName);
           }
@@ -694,13 +925,24 @@ export class WorkspaceMcpRegistry {
       }
     }
 
-    // 重挂枚举：liveAgents × yml 全条目，幂等 ensure + subscribe
+    if (ps.kind === "global") {
+      // 配置驱动重挂（pinned）：不等订阅者，条目即连接（ADR-0011）
+      for (const [serverName, serverCfg] of wanted) {
+        this.ensurePinnedConnection(ps, serverName, serverCfg as ServerConfig);
+      }
+      // 全体 live agent 期望集重算（幂等；项目同名遮蔽者自动跳过，被遮蔽解除
+      // 的 agent 在此拿到全局回退订阅——ADR-0012）
+      for (const entry of [...this.agents.values()]) {
+        this.ensureEntryExpected(entry, false);
+      }
+      return;
+    }
+
+    // 重挂枚举：liveAgents × 期望集（yml + 全局回退），幂等 ensure + subscribe
     for (const agentId of [...ps.liveAgents]) {
       const entry = this.agents.get(agentId);
       if (!entry || entry.pathKey !== ps.key) continue;
-      for (const [serverName, serverCfg] of wanted) {
-        this.subscribeAgentEnumerate(entry, ps, serverName, serverCfg as ServerConfig);
-      }
+      this.ensureEntryExpected(entry, false);
     }
   }
 
